@@ -1,0 +1,53 @@
+services:
+  # 1. Cordis Realtime, Signaling, LiveKit Token & Music Bot API
+  - type: web
+    name: cordis-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci && npm run build --workspace=@cordis/shared && npm run build --workspace=@cordis/server
+    startCommand: npm start --workspace=@cordis/server
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: PORT
+        value: 10000
+      - key: CLIENT_ORIGIN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: SPOTIFY_CLIENT_ID
+        sync: false
+      - key: SPOTIFY_CLIENT_SECRET
+        sync: false
+
+  # 2. Cordis Web Client (Vite + React + RNNoise WASM + WebRTC)
+  - type: web
+    name: cordis-web
+    runtime: static
+    buildCommand: npm ci && npm run build --workspace=@cordis/shared && npm run build --workspace=@cordis/client
+    staticPublishPath: client/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: VITE_API_URL
+        sync: false
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false
+      - key: VITE_LIVEKIT_URL
+        sync: false

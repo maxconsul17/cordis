@@ -1,0 +1,27 @@
+{
+  "name": "cordis",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cordis — Discord + Google Meet real-time workspace with AI noise cancellation, DB soundboard, and synchronized Music Bot for Render + Supabase.",
+  "workspaces": [
+    "packages/shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm run dev --workspace=@cordis/server\" \"npm run dev --workspace=@cordis/client\"",
+    "dev:server": "npm run dev --workspace=@cordis/server",
+    "dev:client": "npm run dev --workspace=@cordis/client",
+    "test": "npm test --workspace=@cordis/shared && npm test --workspace=@cordis/server && npm test --workspace=@cordis/client",
+    "typecheck": "npm run typecheck --workspace=@cordis/shared && npm run typecheck --workspace=@cordis/server && npm run typecheck --workspace=@cordis/client",
+    "build": "npm run build --workspace=@cordis/shared && npm run build --workspace=@cordis/server && npm run build --workspace=@cordis/client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
