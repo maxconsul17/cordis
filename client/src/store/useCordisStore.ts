@@ -20,6 +20,7 @@ import { soundboardAudioEngine } from '../audio/SoundboardAudioEngine';
 import { callManager } from '../rtc/CallManager';
 import { dataService } from '../services/dataService';
 import { API_BASE_URL, getSocket } from '../services/socketClient';
+import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
 
 export type RightDrawerTab = 'none' | 'soundboard' | 'music' | 'members';
 export type CallLayoutMode = 'grid' | 'spotlight';
@@ -136,6 +137,16 @@ interface CordisStore {
 }
 
 let socketListenersAttached = false;
+let supabaseRealtimeAttached = false;
+
+function subscribeAllTextRooms(channels: Channel[]): void {
+  const socket = getSocket();
+  for (const ch of channels) {
+    if (ch.type === 'text') {
+      socket.emit('channel:subscribe', ch.id);
+    }
+  }
+}
 
 function makeEmptyMusicState(channelId: string): MusicQueueState {
   return {
@@ -191,6 +202,10 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
     const socket = getSocket();
     if (!socketListenersAttached) {
       socketListenersAttached = true;
+
+      socket.on('connect', () => {
+        subscribeAllTextRooms(get().channels);
+      });
 
       socket.on('voice:overview', (overview: Record<string, VoiceParticipant[]>) => {
         set({ voiceOverview: overview });
@@ -324,6 +339,93 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       });
     }
 
+    if (isSupabaseConfigured && supabase && !supabaseRealtimeAttached) {
+      supabaseRealtimeAttached = true;
+      supabase
+        .channel('cordis-realtime')
+        .on(
+          'postgres_changes',
+          { event: 'INSERT', schema: 'public', table: 'messages' },
+          (payload) => {
+            const m = payload.new as Record<string, unknown>;
+            const msg: ChatMessage = {
+              id: String(m.id),
+              channelId: String(m.channel_id),
+              authorId: m.author_id ? String(m.author_id) : 'system',
+              authorName: String(m.author_name ?? 'Member'),
+              authorAvatar: m.author_avatar ? String(m.author_avatar) : undefined,
+              isBot: Boolean(m.is_bot),
+              content: String(m.content ?? ''),
+              attachmentUrl: m.attachment_url ? String(m.attachment_url) : undefined,
+              attachmentName: m.attachment_name ? String(m.attachment_name) : undefined,
+              attachmentType: m.attachment_type ? String(m.attachment_type) : undefined,
+              voiceNoteUrl: m.voice_note_url ? String(m.voice_note_url) : undefined,
+              voiceNoteDurationMs:
+                typeof m.voice_note_duration_ms === 'number' ? m.voice_note_duration_ms : undefined,
+              replyToId: m.reply_to_id ? String(m.reply_to_id) : undefined,
+              reactions: [],
+              createdAt: String(m.created_at ?? new Date().toISOString()),
+            };
+            set((s) => {
+              const existing = s.messagesByChannel[msg.channelId] ?? [];
+              if (existing.some((x) => x.id === msg.id)) return s;
+              return {
+                messagesByChannel: {
+                  ...s.messagesByChannel,
+                  [msg.channelId]: [...existing, msg],
+                },
+              };
+            });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: 'INSERT', schema: 'public', table: 'channels' },
+          (payload) => {
+            const c = payload.new as Record<string, unknown>;
+            const ch: Channel = {
+              id: String(c.id),
+              serverId: String(c.server_id),
+              name: String(c.name),
+              topic: c.topic ? String(c.topic) : undefined,
+              type: c.type as ChannelType,
+              position: Number(c.position ?? 0),
+            };
+            set((s) => {
+              if (!s.servers.some((srv) => srv.id === ch.serverId)) return s;
+              if (s.channels.some((existing) => existing.id === ch.id)) return s;
+              return { channels: [...s.channels, ch] };
+            });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: 'INSERT', schema: 'public', table: 'soundboard_clips' },
+          (payload) => {
+            const cl = payload.new as Record<string, unknown>;
+            const clip: SoundboardClip = {
+              id: String(cl.id),
+              serverId: cl.server_id ? String(cl.server_id) : null,
+              name: String(cl.name),
+              emoji: String(cl.emoji ?? '🔊'),
+              category: String(cl.category ?? 'Custom'),
+              storagePath: String(cl.storage_path ?? ''),
+              publicUrl: cl.public_url ? String(cl.public_url) : undefined,
+              durationMs: Number(cl.duration_ms ?? 1500),
+              volume: Number(cl.volume ?? 0.85),
+              hotkey: cl.hotkey ? String(cl.hotkey) : undefined,
+              uploadedBy: cl.uploaded_by ? String(cl.uploaded_by) : 'system',
+              createdAt: String(cl.created_at ?? new Date().toISOString()),
+            };
+            set((s) => {
+              if (s.soundboardClips.some((x) => x.id === clip.id)) return s;
+              return { soundboardClips: [...s.soundboardClips, clip] };
+            });
+          }
+        )
+        .subscribe();
+    }
+
     const profile = await dataService.getCurrentProfile();
     if (!profile) {
       set({ initialized: true, profile: null });
@@ -336,6 +438,8 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       channels.find((c) => c.serverId === activeServerId && c.type === 'text') ??
       channels.find((c) => c.serverId === activeServerId) ??
       null;
+
+    subscribeAllTextRooms(channels);
 
     set({
       initialized: true,
@@ -407,47 +511,87 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
   createServer: async (name) => {
     const profile = get().profile;
     if (!profile || !name.trim()) return;
-    const { server, channels } = await dataService.createServer(name, profile.id);
-    set((s) => ({
-      servers: [...s.servers, server],
-      channels: [...s.channels, ...channels],
-      activeServerId: server.id,
-    }));
-    if (channels[0]) {
-      await get().selectChannel(channels[0].id);
+    try {
+      const { server, channels } = await dataService.createServer(name, profile.id);
+      subscribeAllTextRooms(channels);
+      set((s) => ({
+        servers: [...s.servers, server],
+        channels: [...s.channels, ...channels],
+        activeServerId: server.id,
+      }));
+      const first = channels.find((c) => c.type === 'text') ?? channels[0];
+      if (first) {
+        await get().selectChannel(first.id);
+      }
+      toast.success(`Created server "${server.name}" (Invite: ${server.inviteCode})`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to create server');
     }
-    toast.success(`Created server "${server.name}" (Invite: ${server.inviteCode})`);
   },
 
   joinServerByCode: async (code) => {
     const profile = get().profile;
     if (!profile) return;
-    const joined = await dataService.joinServerByInvite(code, profile.id);
-    if (!joined) {
-      toast.error('Invite code not found.');
-      return;
+    try {
+      const joined = await dataService.joinServerByInvite(code, profile.id);
+      if (!joined) {
+        toast.error('Invite code not found.');
+        return;
+      }
+
+      const workspace = await dataService.fetchWorkspaceData(profile.id);
+      const servers = workspace.servers.some((s) => s.id === joined.server.id)
+        ? workspace.servers
+        : [...workspace.servers, joined.server];
+
+      const mergedChannels = [...workspace.channels];
+      for (const ch of joined.channels) {
+        if (!mergedChannels.some((existing) => existing.id === ch.id)) {
+          mergedChannels.push(ch);
+        }
+      }
+
+      subscribeAllTextRooms(mergedChannels);
+      set({
+        servers,
+        channels: mergedChannels,
+        soundboardClips: workspace.soundboardClips,
+        activeServerId: joined.server.id,
+      });
+
+      const first =
+        mergedChannels.find((c) => c.serverId === joined.server.id && c.type === 'text') ??
+        mergedChannels.find((c) => c.serverId === joined.server.id);
+      if (first) {
+        await get().selectChannel(first.id);
+      }
+      toast.success(`Joined ${joined.server.name}!`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not join server');
     }
-    const { servers, channels } = await dataService.fetchWorkspaceData(profile.id);
-    set({ servers, channels, activeServerId: joined.id });
-    const first = channels.find((c) => c.serverId === joined.id);
-    if (first) await get().selectChannel(first.id);
-    toast.success(`Joined ${joined.name}!`);
   },
 
   createChannel: async (name, type) => {
     const serverId = get().activeServerId;
     if (!serverId || !name.trim()) return;
-    const ch = await dataService.createChannel(serverId, name, type);
-    set((s) => ({ channels: [...s.channels, ch] }));
-    await get().selectChannel(ch.id);
-    toast.success(`Created #${ch.name}`);
+    try {
+      const ch = await dataService.createChannel(serverId, name, type);
+      set((s) => ({ channels: [...s.channels, ch] }));
+      await get().selectChannel(ch.id);
+      toast.success(`Created #${ch.name}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to create channel');
+    }
   },
 
   sendMessage: async (content, attachment, voiceNote) => {
     const s = get();
     const channelId = s.activeChannelId;
     const profile = s.profile;
-    if (!channelId || !profile) return;
+    if (!channelId || !profile) {
+      toast.error('Select or join a server channel before sending messages.');
+      return;
+    }
 
     const trimmed = content.trim();
     if (!trimmed && !attachment && !voiceNote) return;
@@ -457,31 +601,35 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       content = '¯\\_(ツ)_/¯';
     }
 
-    const msg = await dataService.sendMessage({
-      channelId,
-      authorId: profile.id,
-      authorName: profile.displayName,
-      authorAvatar: profile.avatarUrl,
-      content: parsedCmd?.type === 'shrug' ? '¯\\_(ツ)_/¯' : trimmed,
-      attachmentUrl: attachment?.url,
-      attachmentName: attachment?.name,
-      attachmentType: attachment?.type,
-      voiceNoteUrl: voiceNote?.url,
-      voiceNoteDurationMs: voiceNote?.durationMs,
-      replyToId: s.replyingTo?.id,
-    });
+    try {
+      const msg = await dataService.sendMessage({
+        channelId,
+        authorId: profile.id,
+        authorName: profile.displayName,
+        authorAvatar: profile.avatarUrl,
+        content: parsedCmd?.type === 'shrug' ? '¯\\_(ツ)_/¯' : trimmed,
+        attachmentUrl: attachment?.url,
+        attachmentName: attachment?.name,
+        attachmentType: attachment?.type,
+        voiceNoteUrl: voiceNote?.url,
+        voiceNoteDurationMs: voiceNote?.durationMs,
+        replyToId: s.replyingTo?.id,
+      });
 
-    set((prev) => ({
-      replyingTo: null,
-      messagesByChannel: {
-        ...prev.messagesByChannel,
-        [channelId]: [...(prev.messagesByChannel[channelId] ?? []), msg],
-      },
-    }));
-    getSocket().emit('chat:message', msg);
+      set((prev) => ({
+        replyingTo: null,
+        messagesByChannel: {
+          ...prev.messagesByChannel,
+          [channelId]: [...(prev.messagesByChannel[channelId] ?? []), msg],
+        },
+      }));
+      getSocket().emit('chat:message', msg);
 
-    if (parsedCmd && parsedCmd.type !== 'shrug') {
-      await handleSlashBotReply(parsedCmd, channelId, get, set);
+      if (parsedCmd && parsedCmd.type !== 'shrug') {
+        await handleSlashBotReply(parsedCmd, channelId, get, set);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to send message');
     }
   },
 

@@ -232,6 +232,8 @@ alter table public.music_queue_items enable row level security;
 -- Profiles
 create policy "profiles_select_authenticated" on public.profiles
   for select to authenticated using (true);
+create policy "profiles_insert_own" on public.profiles
+  for insert to authenticated with check (auth.uid() = id);
 create policy "profiles_update_own" on public.profiles
   for update to authenticated using (auth.uid() = id);
 
@@ -250,6 +252,8 @@ create policy "server_members_select_member" on public.server_members
   for select to authenticated using (public.is_server_member(server_id));
 create policy "server_members_insert_self" on public.server_members
   for insert to authenticated with check (auth.uid() = user_id);
+create policy "server_members_update_self" on public.server_members
+  for update to authenticated using (auth.uid() = user_id);
 create policy "server_members_delete_self_or_owner" on public.server_members
   for delete to authenticated using (
     auth.uid() = user_id or exists (

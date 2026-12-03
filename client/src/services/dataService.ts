@@ -8,6 +8,7 @@ import {
   type UserProfile,
 } from '@cordis/shared';
 import { createSeedSoundboardClips } from '../audio/SoundboardAudioEngine';
+import { API_BASE_URL } from './socketClient';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
 
 interface LocalSnapshot {
@@ -178,22 +179,88 @@ function writeLocalSnapshot(snapshot: LocalSnapshot): void {
   }
 }
 
+async function ensureSupabaseProfile(): Promise<UserProfile | null> {
+  if (!isSupabaseConfigured || !supabase) return null;
+  const { data: sessionData } = await supabase.auth.getSession();
+  const session = sessionData.session;
+  const user = session?.user;
+  if (!user) return null;
+
+  const { data: existing } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  if (existing) {
+    return {
+      id: existing.id,
+      username: existing.username,
+      displayName: existing.display_name,
+      avatarUrl: existing.avatar_url ?? undefined,
+      status: existing.status,
+      customStatus: existing.custom_status ?? undefined,
+    };
+  }
+
+  // Repair missing profile via authenticated server route (handles users created before triggers)
+  if (session.access_token) {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/servers/ensure-profile`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+        },
+      });
+      if (res.ok) {
+        const body = (await res.json()) as { profile: UserProfile };
+        return body.profile;
+      }
+    } catch {
+      // Fall back to direct profile insert below
+    }
+  }
+
+  const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
+  const displayName =
+    (typeof meta.display_name === 'string' && meta.display_name) ||
+    user.email?.split('@')[0] ||
+    'Member';
+  const username = `${displayName.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'member'}_${user.id.slice(0, 6)}`;
+
+  const { data: inserted } = await supabase
+    .from('profiles')
+    .insert({
+      id: user.id,
+      username,
+      display_name: displayName,
+    })
+    .select()
+    .maybeSingle();
+
+  if (inserted) {
+    return {
+      id: inserted.id,
+      username: inserted.username,
+      displayName: inserted.display_name,
+      avatarUrl: inserted.avatar_url ?? undefined,
+      status: inserted.status,
+      customStatus: inserted.custom_status ?? undefined,
+    };
+  }
+
+  return {
+    id: user.id,
+    username,
+    displayName,
+    status: 'online',
+  };
+}
+
 export const dataService = {
   async getCurrentProfile(): Promise<UserProfile | null> {
     if (isSupabaseConfigured && supabase) {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const user = sessionData.session?.user;
-      if (!user) return null;
-      const { data } = await supabase.from('profiles').select('*').eq('id', user.id).single();
-      if (!data) return null;
-      return {
-        id: data.id,
-        username: data.username,
-        displayName: data.display_name,
-        avatarUrl: data.avatar_url ?? undefined,
-        status: data.status,
-        customStatus: data.custom_status ?? undefined,
-      };
+      return ensureSupabaseProfile();
     }
 
     return readLocalSnapshot().profile;
@@ -243,12 +310,20 @@ export const dataService = {
       },
     });
     if (error || !data.user) throw error ?? new Error('Sign up failed');
-    return {
-      id: data.user.id,
-      username: displayName.toLowerCase(),
-      displayName,
-      status: 'online',
-    };
+    if (!data.session) {
+      throw new Error(
+        'Account created! Please confirm your email (or disable Confirm Email in Supabase Auth), then sign in.'
+      );
+    }
+    const profile = await ensureSupabaseProfile();
+    return (
+      profile ?? {
+        id: data.user.id,
+        username: displayName.toLowerCase(),
+        displayName,
+        status: 'online',
+      }
+    );
   },
 
   async signOut(): Promise<void> {
@@ -396,29 +471,93 @@ export const dataService = {
     return { server, channels };
   },
 
-  async joinServerByInvite(inviteCode: string, userId: string): Promise<Server | null> {
+  async joinServerByInvite(
+    inviteCode: string,
+    userId: string
+  ): Promise<{ server: Server; channels: Channel[] } | null> {
     const code = inviteCode.trim().toUpperCase();
     if (isSupabaseConfigured && supabase) {
-      const { data: server } = await supabase
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+
+      // Primary path: verified backend join (handles RLS cleanly and returns server + channels)
+      if (accessToken) {
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/servers/join`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`,
+            },
+            body: JSON.stringify({ inviteCode: code }),
+          });
+          if (res.status === 404) return null;
+          if (res.ok) {
+            return (await res.json()) as { server: Server; channels: Channel[] };
+          }
+          if (res.status !== 501) {
+            const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errBody.error || 'Failed to join server');
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes('Failed to fetch')) {
+            throw err;
+          }
+        }
+      }
+
+      // Direct Supabase fallback (uses INSERT instead of UPSERT to avoid missing UPDATE RLS policy)
+      const { data: server, error: srvErr } = await supabase
         .from('servers')
         .select('*')
         .eq('invite_code', code)
-        .single();
+        .maybeSingle();
+      if (srvErr) throw new Error(srvErr.message);
       if (!server) return null;
-      await supabase
+
+      const { error: memberErr } = await supabase
         .from('server_members')
-        .upsert({ server_id: server.id, user_id: userId, role: 'member' });
+        .insert({ server_id: server.id, user_id: userId, role: 'member' });
+
+      if (memberErr && memberErr.code !== '23505') {
+        throw new Error(memberErr.message);
+      }
+
+      const { data: chans, error: chanErr } = await supabase
+        .from('channels')
+        .select('*')
+        .eq('server_id', server.id)
+        .order('position');
+
+      if (chanErr) throw new Error(chanErr.message);
+
       return {
-        id: server.id,
-        name: server.name,
-        accentColor: server.accent_color,
-        ownerId: server.owner_id,
-        inviteCode: server.invite_code,
-        createdAt: server.created_at,
+        server: {
+          id: server.id,
+          name: server.name,
+          accentColor: server.accent_color,
+          ownerId: server.owner_id,
+          inviteCode: server.invite_code,
+          createdAt: server.created_at,
+        },
+        channels: (chans ?? []).map((c) => ({
+          id: c.id,
+          serverId: c.server_id,
+          name: c.name,
+          topic: c.topic ?? undefined,
+          type: c.type,
+          position: c.position,
+        })),
       };
     }
+
     const snap = readLocalSnapshot();
-    return snap.servers.find((s) => s.inviteCode.toUpperCase() === code) ?? null;
+    const found = snap.servers.find((s) => s.inviteCode.toUpperCase() === code);
+    if (!found) return null;
+    return {
+      server: found,
+      channels: snap.channels.filter((c) => c.serverId === found.id),
+    };
   },
 
   async createChannel(serverId: string, name: string, type: ChannelType): Promise<Channel> {
@@ -509,7 +648,8 @@ export const dataService = {
         })
         .select()
         .single();
-      if (!error && data) {
+      if (error) throw new Error(error.message);
+      if (data) {
         fullMsg.id = data.id;
         fullMsg.createdAt = data.created_at;
       }
@@ -592,7 +732,8 @@ export const dataService = {
         })
         .select()
         .single();
-      if (!error && data) {
+      if (error) throw new Error(error.message);
+      if (data) {
         clip.id = data.id;
         clip.createdAt = data.created_at;
       }

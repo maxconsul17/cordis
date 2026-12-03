@@ -6,6 +6,7 @@ import { CallStageView } from './components/CallStageView';
 import { ChannelSidebar } from './components/ChannelSidebar';
 import { ChatView } from './components/ChatView';
 import { CloudStatusModal } from './components/CloudStatusModal';
+import { EmptyServerWelcome } from './components/EmptyServerWelcome';
 import { FloatingCallPiP } from './components/FloatingCallPiP';
 import { GreenRoomModal } from './components/GreenRoomModal';
 import { MusicBotDrawer } from './components/MusicBotDrawer';
@@ -18,6 +19,7 @@ export function App() {
   const {
     initialized,
     profile,
+    servers,
     channels,
     activeChannelId,
     activeVoiceChannelId,
@@ -148,7 +150,9 @@ export function App() {
             <main className="flex min-h-0 flex-1 overflow-hidden">
               {showingCallStage ? (
                 <CallStageView />
-              ) : activeChannel && activeChannel.type !== 'text' ? (
+              ) : servers.length === 0 || !activeChannel ? (
+                <EmptyServerWelcome />
+              ) : activeChannel.type !== 'text' ? (
                 <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
                   <Video className="h-10 w-10 text-emerald-400" />
                   <div>

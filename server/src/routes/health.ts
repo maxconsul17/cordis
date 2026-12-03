@@ -2,6 +2,14 @@ import type { FastifyInstance } from 'fastify';
 import type { ServerEnv } from '../app.js';
 
 export function registerHealthRoutes(fastify: FastifyInstance, env: ServerEnv): void {
+  fastify.get('/', async () => {
+    return {
+      service: 'cordis-api',
+      status: 'ok',
+      health: '/health',
+    };
+  });
+
   fastify.get('/health', async () => {
     return {
       status: 'ok',

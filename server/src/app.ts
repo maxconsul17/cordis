@@ -4,7 +4,14 @@ import { Server as SocketIOServer } from 'socket.io';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerLiveKitRoutes } from './routes/livekit.js';
 import { registerMusicRoutes } from './routes/music.js';
+import {
+  createSupabaseAdminService,
+  registerServerRoutes,
+  type SupabaseAdminLike,
+} from './routes/servers.js';
 import { attachSocketHub } from './socket/hub.js';
+
+export type { SupabaseAdminLike } from './routes/servers.js';
 
 export interface ServerEnv {
   PORT?: number;
@@ -21,6 +28,7 @@ export interface ServerEnv {
 export interface BuildAppOptions {
   env?: ServerEnv;
   fetchImpl?: typeof fetch;
+  supabaseAdmin?: SupabaseAdminLike | null;
 }
 
 export interface CordisApp {
@@ -53,9 +61,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<CordisApp
     credentials: true,
   });
 
+  const supabaseAdmin =
+    options.supabaseAdmin !== undefined
+      ? options.supabaseAdmin
+      : env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY
+        ? createSupabaseAdminService(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY)
+        : null;
+
   registerHealthRoutes(fastify, env);
   registerLiveKitRoutes(fastify, env);
   registerMusicRoutes(fastify, env, options.fetchImpl ?? fetch);
+  registerServerRoutes(fastify, supabaseAdmin);
 
   const io = new SocketIOServer(fastify.server, {
     cors: {
