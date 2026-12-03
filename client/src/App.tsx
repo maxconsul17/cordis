@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Disc3, Menu, Radio, Search, Sparkles, Video, X } from 'lucide-react';
+import { Disc3, Menu, Radio, Search, Sparkles, Users, Video, X } from 'lucide-react';
 import { Toaster } from 'sonner';
 import { AuthGate } from './components/AuthGate';
 import { CallStageView } from './components/CallStageView';
@@ -9,6 +9,7 @@ import { CloudStatusModal } from './components/CloudStatusModal';
 import { EmptyServerWelcome } from './components/EmptyServerWelcome';
 import { FloatingCallPiP } from './components/FloatingCallPiP';
 import { GreenRoomModal } from './components/GreenRoomModal';
+import { MembersDrawer } from './components/MembersDrawer';
 import { MusicBotDrawer } from './components/MusicBotDrawer';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { ServerRail } from './components/ServerRail';
@@ -21,6 +22,7 @@ export function App() {
     profile,
     servers,
     channels,
+    serverMembers,
     activeChannelId,
     activeVoiceChannelId,
     rightDrawer,
@@ -144,6 +146,24 @@ export function App() {
                   )}
                   <span className="hidden sm:inline">Music Bot</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRightDrawer('members')}
+                  className={`pressable inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                    rightDrawer === 'members'
+                      ? 'bg-white/15 text-white'
+                      : 'border border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+                  }`}
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Members</span>
+                  {serverMembers.length > 0 && (
+                    <span className="rounded bg-white/10 px-1 text-[10px] tabular-nums">
+                      {serverMembers.length}
+                    </span>
+                  )}
+                </button>
               </div>
             </header>
 
@@ -175,6 +195,7 @@ export function App() {
 
               {rightDrawer === 'soundboard' && <SoundboardDrawer />}
               {rightDrawer === 'music' && <MusicBotDrawer />}
+              {rightDrawer === 'members' && <MembersDrawer />}
             </main>
           </div>
 

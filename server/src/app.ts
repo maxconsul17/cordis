@@ -71,7 +71,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<CordisApp
   registerHealthRoutes(fastify, env);
   registerLiveKitRoutes(fastify, env);
   registerMusicRoutes(fastify, env, options.fetchImpl ?? fetch);
-  registerServerRoutes(fastify, supabaseAdmin);
 
   const io = new SocketIOServer(fastify.server, {
     cors: {
@@ -81,6 +80,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<CordisApp
   });
 
   attachSocketHub(io);
+  registerServerRoutes(fastify, supabaseAdmin, io);
 
   return {
     fastify,

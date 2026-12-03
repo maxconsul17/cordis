@@ -9,6 +9,7 @@ import {
   type MusicQueueState,
   type MusicTrack,
   type Server,
+  type ServerMemberProfile,
   type SoundboardClip,
   type SoundboardTriggerEvent,
   type UserProfile,
@@ -30,6 +31,8 @@ interface CordisStore {
   profile: UserProfile | null;
   servers: Server[];
   channels: Channel[];
+  serverMembers: ServerMemberProfile[];
+  onlineUserIds: string[];
   activeServerId: string | null;
   activeChannelId: string | null;
   messagesByChannel: Record<string, ChatMessage[]>;
@@ -73,6 +76,7 @@ interface CordisStore {
 
   selectServer: (serverId: string) => void;
   selectChannel: (channelId: string) => Promise<void>;
+  refreshServerMembers: (serverId?: string) => Promise<void>;
   createServer: (name: string) => Promise<void>;
   joinServerByCode: (code: string) => Promise<void>;
   createChannel: (name: string, type: ChannelType) => Promise<void>;
@@ -167,6 +171,8 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
   profile: null,
   servers: [],
   channels: [],
+  serverMembers: [],
+  onlineUserIds: [],
   activeServerId: null,
   activeChannelId: null,
   messagesByChannel: {},
@@ -194,7 +200,8 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
   localMusicVolume: 75,
   watchYouTubeTogether: true,
 
-  rightDrawer: 'none',
+  rightDrawer:
+    typeof window !== 'undefined' && window.innerWidth >= 1100 ? 'members' : 'none',
   quickSwitcherOpen: false,
   cloudModalOpen: false,
 
@@ -205,6 +212,23 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
 
       socket.on('connect', () => {
         subscribeAllTextRooms(get().channels);
+        const curProfile = get().profile;
+        if (curProfile) {
+          socket.emit('presence:identify', {
+            userId: curProfile.id,
+            displayName: curProfile.displayName,
+          });
+        }
+      });
+
+      socket.on('presence:online-users', (userIds: string[]) => {
+        set({ onlineUserIds: userIds });
+      });
+
+      socket.on('server:members-updated', (payload: { serverId: string }) => {
+        if (payload?.serverId && payload.serverId === get().activeServerId) {
+          void get().refreshServerMembers(payload.serverId);
+        }
       });
 
       socket.on('voice:overview', (overview: Record<string, VoiceParticipant[]>) => {
@@ -440,6 +464,10 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       null;
 
     subscribeAllTextRooms(channels);
+    socket.emit('presence:identify', {
+      userId: profile.id,
+      displayName: profile.displayName,
+    });
 
     set({
       initialized: true,
@@ -450,6 +478,10 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       activeServerId,
       activeChannelId: firstChannel?.id ?? null,
     });
+
+    if (activeServerId) {
+      void get().refreshServerMembers(activeServerId);
+    }
 
     if (firstChannel) {
       await get().selectChannel(firstChannel.id);
@@ -487,8 +519,21 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
     const serverChannels = get().channels.filter((c) => c.serverId === serverId);
     const firstText = serverChannels.find((c) => c.type === 'text') ?? serverChannels[0] ?? null;
     set({ activeServerId: serverId });
+    void get().refreshServerMembers(serverId);
     if (firstText) {
       void get().selectChannel(firstText.id);
+    }
+  },
+
+  refreshServerMembers: async (explicitServerId) => {
+    const serverId = explicitServerId ?? get().activeServerId;
+    if (!serverId) {
+      set({ serverMembers: [] });
+      return;
+    }
+    const members = await dataService.fetchServerMembers(serverId, get().profile);
+    if (get().activeServerId === serverId) {
+      set({ serverMembers: members });
     }
   },
 
@@ -523,6 +568,7 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       if (first) {
         await get().selectChannel(first.id);
       }
+      void get().refreshServerMembers(server.id);
       toast.success(`Created server "${server.name}" (Invite: ${server.inviteCode})`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create server');
@@ -565,6 +611,7 @@ export const useCordisStore = create<CordisStore>((set, get) => ({
       if (first) {
         await get().selectChannel(first.id);
       }
+      void get().refreshServerMembers(joined.server.id);
       toast.success(`Joined ${joined.server.name}!`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not join server');

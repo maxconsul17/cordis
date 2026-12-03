@@ -90,8 +90,14 @@ function advanceTrack(state: MusicQueueState, now: number): MusicQueueState {
 export function attachSocketHub(io: SocketIOServer): void {
   const voiceRooms = new Map<string, Map<string, VoiceParticipant>>();
   const socketToChannel = new Map<string, string>();
+  const socketToUser = new Map<string, string>();
   const musicQueues = new Map<string, MusicQueueState>();
   const lastSoundboardAt = new Map<string, number>();
+
+  const broadcastOnlineUsers = () => {
+    const uniqueIds = Array.from(new Set(socketToUser.values()));
+    io.emit('presence:online-users', uniqueIds);
+  };
 
   const getParticipantsList = (channelId: string): VoiceParticipant[] => {
     return Array.from(voiceRooms.get(channelId)?.values() ?? []);
@@ -131,10 +137,18 @@ export function attachSocketHub(io: SocketIOServer): void {
       initialSnapshot[channelId] = Array.from(map.values());
     }
     socket.emit('voice:overview', initialSnapshot);
+    socket.emit('presence:online-users', Array.from(new Set(socketToUser.values())));
 
-    socket.on('channel:subscribe', (channelId: string) => {
+    socket.on('presence:identify', (payload: { userId: string }) => {
+      if (!payload?.userId) return;
+      socketToUser.set(socket.id, payload.userId);
+      broadcastOnlineUsers();
+    });
+
+    socket.on('channel:subscribe', (channelId: string, ack?: () => void) => {
       if (!channelId) return;
       socket.join(`text:${channelId}`);
+      if (typeof ack === 'function') ack();
     });
 
     socket.on('chat:message', (message: ChatMessage) => {
@@ -378,6 +392,9 @@ export function attachSocketHub(io: SocketIOServer): void {
 
     socket.on('disconnect', () => {
       leaveCurrentVoiceRoom(socket);
+      if (socketToUser.delete(socket.id)) {
+        broadcastOnlineUsers();
+      }
     });
   });
 }

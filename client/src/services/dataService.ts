@@ -4,6 +4,7 @@ import {
   type ChannelType,
   type ChatMessage,
   type Server,
+  type ServerMemberProfile,
   type SoundboardClip,
   type UserProfile,
 } from '@cordis/shared';
@@ -754,5 +755,61 @@ export const dataService = {
     const snap = readLocalSnapshot();
     snap.soundboardClips = snap.soundboardClips.filter((c) => c.id !== clipId);
     writeLocalSnapshot(snap);
+  },
+
+  async fetchServerMembers(
+    serverId: string,
+    fallbackProfile: UserProfile | null
+  ): Promise<ServerMemberProfile[]> {
+    if (isSupabaseConfigured && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (token) {
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/servers/${serverId}/members`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const body = (await res.json()) as { members: ServerMemberProfile[] };
+            if (Array.isArray(body.members)) {
+              return body.members;
+            }
+          }
+        } catch {
+          // Fall back to direct Supabase query below
+        }
+      }
+
+      const { data } = await supabase
+        .from('server_members')
+        .select('role, joined_at, profiles(id, username, display_name, avatar_url)')
+        .eq('server_id', serverId);
+
+      return (data ?? [])
+        .map((row: Record<string, unknown>) => {
+          const p = row.profiles as Record<string, unknown> | null;
+          if (!p) return null;
+          return {
+            userId: String(p.id),
+            username: String(p.username ?? ''),
+            displayName: String(p.display_name ?? 'Member'),
+            avatarUrl: p.avatar_url ? String(p.avatar_url) : undefined,
+            role: (row.role as 'owner' | 'admin' | 'member') ?? 'member',
+            joinedAt: row.joined_at ? String(row.joined_at) : undefined,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+    }
+
+    if (!fallbackProfile) return [];
+    return [
+      {
+        userId: fallbackProfile.id,
+        username: fallbackProfile.username,
+        displayName: fallbackProfile.displayName,
+        avatarUrl: fallbackProfile.avatarUrl,
+        role: 'owner',
+      },
+    ];
   },
 };

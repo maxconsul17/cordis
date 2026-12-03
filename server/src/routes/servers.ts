@@ -1,7 +1,14 @@
 import { createClient } from '@supabase/supabase-js';
 import type { FastifyInstance } from 'fastify';
+import type { Server as SocketIOServer } from 'socket.io';
 import { z } from 'zod';
-import type { Channel, Server, UserProfile } from '@cordis/shared';
+import type {
+  Channel,
+  ChatMessage,
+  Server,
+  ServerMemberProfile,
+  UserProfile,
+} from '@cordis/shared';
 
 export interface VerifiedAuthUser {
   id: string;
@@ -10,13 +17,18 @@ export interface VerifiedAuthUser {
   avatarUrl?: string;
 }
 
+export interface JoinServerResult {
+  alreadyMember?: boolean;
+  server: Server;
+  channels: Channel[];
+}
+
 export interface SupabaseAdminLike {
   getUserByToken: (token: string) => Promise<VerifiedAuthUser | null>;
   ensureProfile: (user: VerifiedAuthUser) => Promise<UserProfile>;
-  joinServerByInviteCode: (
-    inviteCode: string,
-    userId: string
-  ) => Promise<{ server: Server; channels: Channel[] } | null>;
+  joinServerByInviteCode: (inviteCode: string, userId: string) => Promise<JoinServerResult | null>;
+  listServerMembers: (serverId: string) => Promise<ServerMemberProfile[]>;
+  insertWelcomeMessage?: (channelId: string, content: string) => Promise<ChatMessage | null>;
 }
 
 export function createSupabaseAdminService(
@@ -103,14 +115,22 @@ export function createSupabaseAdminService(
       if (srvErr) throw new Error(srvErr.message);
       if (!srv) return null;
 
-      const { error: memberErr } = await admin
+      const { data: existingMember } = await admin
         .from('server_members')
-        .upsert(
-          { server_id: srv.id, user_id: userId, role: 'member' },
-          { onConflict: 'server_id,user_id', ignoreDuplicates: true }
-        );
+        .select('user_id')
+        .eq('server_id', srv.id)
+        .eq('user_id', userId)
+        .maybeSingle();
 
-      if (memberErr) throw new Error(memberErr.message);
+      if (!existingMember) {
+        const { error: memberErr } = await admin
+          .from('server_members')
+          .upsert(
+            { server_id: srv.id, user_id: userId, role: 'member' },
+            { onConflict: 'server_id,user_id', ignoreDuplicates: true }
+          );
+        if (memberErr) throw new Error(memberErr.message);
+      }
 
       const { data: chans, error: chanErr } = await admin
         .from('channels')
@@ -121,6 +141,7 @@ export function createSupabaseAdminService(
       if (chanErr) throw new Error(chanErr.message);
 
       return {
+        alreadyMember: Boolean(existingMember),
         server: {
           id: srv.id,
           name: srv.name,
@@ -140,6 +161,56 @@ export function createSupabaseAdminService(
         })),
       };
     },
+
+    async listServerMembers(serverId: string): Promise<ServerMemberProfile[]> {
+      const { data, error } = await admin
+        .from('server_members')
+        .select('role, joined_at, profiles(id, username, display_name, avatar_url)')
+        .eq('server_id', serverId);
+
+      if (error) throw new Error(error.message);
+
+      return (data ?? [])
+        .map((row: Record<string, unknown>) => {
+          const p = row.profiles as Record<string, unknown> | null;
+          if (!p) return null;
+          return {
+            userId: String(p.id),
+            username: String(p.username ?? ''),
+            displayName: String(p.display_name ?? 'Member'),
+            avatarUrl: p.avatar_url ? String(p.avatar_url) : undefined,
+            role: (row.role as 'owner' | 'admin' | 'member') ?? 'member',
+            joinedAt: row.joined_at ? String(row.joined_at) : undefined,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+    },
+
+    async insertWelcomeMessage(channelId: string, content: string): Promise<ChatMessage | null> {
+      const { data, error } = await admin
+        .from('messages')
+        .insert({
+          channel_id: channelId,
+          author_id: null,
+          author_name: 'Cordis Bot',
+          is_bot: true,
+          content,
+        })
+        .select()
+        .single();
+
+      if (error || !data) return null;
+      return {
+        id: data.id,
+        channelId: data.channel_id,
+        authorId: 'cordis-bot',
+        authorName: data.author_name,
+        isBot: true,
+        content: data.content,
+        reactions: [],
+        createdAt: data.created_at,
+      };
+    },
   };
 }
 
@@ -155,7 +226,8 @@ function extractBearerToken(headerValue?: string | string[]): string | null {
 
 export function registerServerRoutes(
   fastify: FastifyInstance,
-  supabaseAdmin: SupabaseAdminLike | null
+  supabaseAdmin: SupabaseAdminLike | null,
+  io?: SocketIOServer
 ): void {
   fastify.post('/api/servers/ensure-profile', async (request, reply) => {
     const token = extractBearerToken(request.headers.authorization);
@@ -172,6 +244,25 @@ export function registerServerRoutes(
     const profile = await supabaseAdmin.ensureProfile(user);
     return { profile };
   });
+
+  fastify.get<{ Params: { serverId: string } }>(
+    '/api/servers/:serverId/members',
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      if (!token) {
+        return reply.code(401).send({ error: 'Missing bearer token' });
+      }
+      if (!supabaseAdmin) {
+        return reply.code(501).send({ error: 'Supabase admin is not configured on server' });
+      }
+      const user = await supabaseAdmin.getUserByToken(token);
+      if (!user) {
+        return reply.code(401).send({ error: 'Invalid or expired auth token' });
+      }
+      const members = await supabaseAdmin.listServerMembers(request.params.serverId);
+      return { members };
+    }
+  );
 
   fastify.post('/api/servers/join', async (request, reply) => {
     const token = extractBearerToken(request.headers.authorization);
@@ -191,7 +282,7 @@ export function registerServerRoutes(
       return reply.code(401).send({ error: 'Invalid or expired auth token' });
     }
 
-    await supabaseAdmin.ensureProfile(user);
+    const profile = await supabaseAdmin.ensureProfile(user);
     const joined = await supabaseAdmin.joinServerByInviteCode(
       parsed.data.inviteCode.trim().toUpperCase(),
       user.id
@@ -200,6 +291,25 @@ export function registerServerRoutes(
       return reply.code(404).send({ error: 'Invite code not found' });
     }
 
-    return joined;
+    if (!joined.alreadyMember) {
+      io?.emit('server:members-updated', { serverId: joined.server.id });
+      const generalChannel =
+        joined.channels.find((c) => c.type === 'text' && c.name === 'general') ??
+        joined.channels.find((c) => c.type === 'text');
+      if (generalChannel && supabaseAdmin.insertWelcomeMessage) {
+        const welcome = await supabaseAdmin.insertWelcomeMessage(
+          generalChannel.id,
+          `👋 **${profile.displayName}** joined **${joined.server.name}**!`
+        );
+        if (welcome) {
+          io?.to(`text:${generalChannel.id}`).emit('chat:message', welcome);
+        }
+      }
+    }
+
+    return {
+      server: joined.server,
+      channels: joined.channels,
+    };
   });
 }

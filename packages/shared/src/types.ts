@@ -19,6 +19,15 @@ export interface Server {
   createdAt: string;
 }
 
+export interface ServerMemberProfile {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl?: string;
+  role: 'owner' | 'admin' | 'member';
+  joinedAt?: string;
+}
+
 export type ChannelType = 'text' | 'voice' | 'video';
 
 export interface Channel {
